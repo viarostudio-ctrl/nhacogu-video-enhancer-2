@@ -1,0 +1,85 @@
+name: Enhance Shopee Videos (1080p)
+
+on:
+  schedule:
+    # 04:00 sáng GMT+7 hằng ngày (21:00 UTC) - lệch 1 tiếng so với Repo 1
+    - cron: '0 21 * * *'
+  workflow_dispatch:
+    inputs:
+      batch_size:
+        description: 'Số lượng video xử lý trong lượt chạy này (1-30)'
+        required: false
+        default: '10'
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: enhance-shopee-videos
+  cancel-in-progress: false
+
+jobs:
+  enhance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Ensure FFmpeg is installed
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg
+          fi
+          ffmpeg -version | head -n 1
+
+      - name: Restore existing gh-pages videos
+        run: |
+          mkdir -p public
+          if git -C repo ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+            git -C repo fetch --depth 1 origin gh-pages
+            git -C repo worktree add --detach "$(pwd)/existing-pages" FETCH_HEAD
+            cp -a existing-pages/*_hd.mp4 public/ 2>/dev/null || true
+            git -C repo worktree remove "$(pwd)/existing-pages"
+            echo "Restored existing MP4 count: $(ls -1 public/*_hd.mp4 2>/dev/null | wc -l)"
+          else
+            echo "Branch gh-pages does not exist yet."
+          fi
+
+      - name: Prepare and enhance videos (FFmpeg 1080p)
+        id: prepare
+        env:
+          BRIDGE_URL: ${{ secrets.BRIDGE_URL }}
+          BRIDGE_SECRET: ${{ secrets.BRIDGE_SECRET }}
+          BATCH_SIZE: ${{ github.event.inputs.batch_size || '10' }}
+          PUBLIC_DIR: public
+          MANIFEST_PATH: enhanced_manifest.json
+        run: python3 repo/scripts/enhance_videos.py prepare
+
+      - name: Publish clean orphan gh-pages branch
+        if: steps.prepare.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd public
+          git init -b gh-pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "chore: update enhanced 1080p videos ($(date -u '+%Y-%m-%d %H:%M UTC'))"
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          git push -f origin gh-pages
+
+      - name: Verify live URLs and update Google Sheet
+        if: steps.prepare.outputs.enhanced_count != '0'
+        env:
+          BRIDGE_URL: ${{ secrets.BRIDGE_URL }}
+          BRIDGE_SECRET: ${{ secrets.BRIDGE_SECRET }}
+          MANIFEST_PATH: enhanced_manifest.json
+        run: python3 repo/scripts/enhance_videos.py finalize
